@@ -375,10 +375,10 @@
     },
     {
       "id": "certificate-capacity-variance",
-      "name": "Working capacity variance",
-      "description": "One row per cell, in prisons with an active certification requirement and a current cell certificate, where the working capacity held on the approved cell certificate differs from the working capacity the cell is actually operating at today. A cell that is temporarily deactivated - or that sits under a temporarily deactivated wing, landing or spur - operates at a working capacity of zero while the certificate continues to hold its certified figure, so temporary changes show up here as a variance. Cells present live but absent from the certificate, and cells on the certificate that no longer exist, are also listed. Each row carries the cell's specialist cell types, taken from the live cell, or from the certificate for a cell that no longer exists. Archived (permanently deactivated) cells are excluded because archiving zeroes capacity and removes certification.",
+      "name": "Capacity variance",
+      "description": "One row per cell, in prisons with an active certification requirement and a current cell certificate, where the CNA, working capacity or maximum capacity held on the approved cell certificate differs from the figure the cell is actually operating at today. A cell that is temporarily deactivated - or that sits under a temporarily deactivated wing, landing or spur - operates at a working capacity of zero while the certificate continues to hold its certified figure, so temporary changes show up here as a working capacity variance; its CNA and maximum capacity are compared as held. Cells present live but absent from the certificate, and cells on the certificate that no longer exist, are also listed. Each row carries the cell's specialist cell types, taken from the live cell, or from the certificate for a cell that no longer exists. Archived (permanently deactivated) cells are excluded because archiving zeroes capacity and removes certification.",
       "datasource": "dps_locations",
-      "query": "WITH cfg AS (\n    SELECT p.prison_id, p.name AS prison_name\n    FROM prisons.prisonregister_prison p\n    JOIN prisons.locationsinsideprison_prison_configuration pc ON pc.prison_id = p.prison_id\n    WHERE p.active = true AND pc.certification_approval_required = true\n),\nroots AS (\n    SELECT l.id AS loc_id, c.prison_id\n    FROM prisons.locationsinsideprison_cell_certificate c\n    JOIN cfg ON cfg.prison_id = c.prison_id\n    JOIN prisons.locationsinsideprison_cell_certificate_location l ON l.cell_certificate_id = c.id\n    WHERE c.current = true\n),\nn2 AS (SELECT l.id AS loc_id, r.prison_id FROM prisons.locationsinsideprison_cell_certificate_location l JOIN roots r ON l.parent_location_id = r.loc_id),\nn3 AS (SELECT l.id AS loc_id, r.prison_id FROM prisons.locationsinsideprison_cell_certificate_location l JOIN n2 r ON l.parent_location_id = r.loc_id),\nn4 AS (SELECT l.id AS loc_id, r.prison_id FROM prisons.locationsinsideprison_cell_certificate_location l JOIN n3 r ON l.parent_location_id = r.loc_id),\nn5 AS (SELECT l.id AS loc_id, r.prison_id FROM prisons.locationsinsideprison_cell_certificate_location l JOIN n4 r ON l.parent_location_id = r.loc_id),\nn6 AS (SELECT l.id AS loc_id, r.prison_id FROM prisons.locationsinsideprison_cell_certificate_location l JOIN n5 r ON l.parent_location_id = r.loc_id),\ncert_ids AS (\n    SELECT loc_id, prison_id FROM roots\n    UNION ALL SELECT loc_id, prison_id FROM n2\n    UNION ALL SELECT loc_id, prison_id FROM n3\n    UNION ALL SELECT loc_id, prison_id FROM n4\n    UNION ALL SELECT loc_id, prison_id FROM n5\n    UNION ALL SELECT loc_id, prison_id FROM n6\n),\ncert AS (\n    SELECT ci.prison_id,\n           l.path_hierarchy,\n           l.location_code,\n           l.cell_mark,\n           l.certified_normal_accommodation,\n           l.working_capacity,\n           l.max_capacity,\n           l.specialist_cell_types\n    FROM cert_ids ci\n    JOIN prisons.locationsinsideprison_cell_certificate_location l ON l.id = ci.loc_id\n    WHERE l.location_type = 'CELL' AND l.converted_cell_type IS NULL\n),\ninactive_ancestors AS (\n    SELECT c.id AS loc_id\n    FROM prisons.locationsinsideprison_location c\n    JOIN cfg ON cfg.prison_id = c.prison_id\n    JOIN prisons.locationsinsideprison_location a\n      ON a.prison_id = c.prison_id\n     AND c.path_hierarchy LIKE a.path_hierarchy || '-%'\n     AND a.status <> 'ACTIVE'\n    WHERE c.location_type_discriminator = 'CELL'\n    GROUP BY c.id\n),\nlive_cell_types AS (\n    SELECT location_id, LISTAGG(DISTINCT val, ', ') WITHIN GROUP (ORDER BY val) AS cell_type\n    FROM (SELECT location_id, INITCAP(REPLACE(specialist_cell_type, '_', ' ')) AS val\n          FROM prisons.locationsinsideprison_specialist_cell) sc\n    GROUP BY location_id\n),\nlive AS (\n    SELECT l.id,\n           l.prison_id,\n           l.path_hierarchy,\n           l.code AS location_code,\n           l.cell_mark,\n           l.status,\n           l.deactivated_reason,\n           CAST(l.deactivated_date AS DATE) AS deactivated_date,\n           l.proposed_reactivation_date,\n           l.temporarily_off_cell_cert,\n           cap.certified_normal_accommodation AS cna,\n           cap.max_capacity,\n           lct.cell_type,\n           (CASE WHEN l.status = 'ACTIVE' AND ia.loc_id IS NULL THEN TRUE ELSE FALSE END) AS operationally_active,\n           (CASE WHEN l.status = 'ACTIVE' AND ia.loc_id IS NULL THEN COALESCE(cap.working_capacity, 0) ELSE 0 END) AS actual_working_capacity\n    FROM prisons.locationsinsideprison_location l\n    JOIN cfg ON cfg.prison_id = l.prison_id\n    LEFT JOIN prisons.locationsinsideprison_capacity cap ON cap.id = l.capacity_id\n    LEFT JOIN inactive_ancestors ia ON ia.loc_id = l.id\n    LEFT JOIN live_cell_types lct ON lct.location_id = l.id\n    WHERE l.location_type_discriminator = 'CELL' AND l.converted_cell_type IS NULL\n),\ncmp AS (\n    SELECT\n        COALESCE(lv.prison_id, ct.prison_id) AS prison_id,\n        COALESCE(lv.path_hierarchy, ct.path_hierarchy) AS path_hierarchy,\n        ct.path_hierarchy AS cert_path_hierarchy,\n        lv.id,\n        COALESCE(lv.location_code, ct.location_code) AS location_code,\n        COALESCE(lv.cell_mark, ct.cell_mark) AS cell_mark,\n        (CASE WHEN lv.id IS NOT NULL THEN lv.cell_type\n              ELSE INITCAP(REPLACE(REPLACE(NULLIF(ct.specialist_cell_types, ''), '_', ' '), ',', ', '))\n         END) AS cell_type,\n        lv.status,\n        lv.deactivated_reason,\n        lv.deactivated_date,\n        lv.proposed_reactivation_date,\n        lv.temporarily_off_cell_cert,\n        lv.operationally_active,\n        lv.cna,\n        lv.max_capacity,\n        lv.actual_working_capacity,\n        ct.certified_normal_accommodation AS certified_cna,\n        ct.working_capacity AS certified_working_capacity,\n        ct.max_capacity AS certified_max_capacity\n    FROM live lv\n    FULL OUTER JOIN cert ct ON ct.prison_id = lv.prison_id AND ct.path_hierarchy = lv.path_hierarchy\n)\nSELECT\n    cmp.prison_id,\n    cfg.prison_name,\n    cfg.prison_name || '-' || LPAD(SPLIT_PART(cmp.path_hierarchy, '-', 1), 6, '0') || '-' || LPAD(SPLIT_PART(cmp.path_hierarchy, '-', 2), 6, '0') || '-' || LPAD(SPLIT_PART(cmp.path_hierarchy, '-', 3), 6, '0') || '-' || LPAD(SPLIT_PART(cmp.path_hierarchy, '-', 4), 6, '0') || '-' || LPAD(SPLIT_PART(cmp.path_hierarchy, '-', 5), 6, '0') || '-' || LPAD(SPLIT_PART(cmp.path_hierarchy, '-', 6), 6, '0') AS sort_key,\n    cmp.id,\n    cmp.path_hierarchy,\n    COALESCE(CASE WHEN cmp.id IS NULL THEN '' ELSE cmp.path_hierarchy END, '') AS cell_link_text,\n    'Current cell certificate' AS certificate_link_text,\n    cmp.location_code,\n    cmp.cell_mark,\n    cmp.cell_type,\n    cmp.certified_working_capacity,\n    COALESCE(cmp.actual_working_capacity, 0) AS actual_working_capacity,\n    COALESCE(cmp.actual_working_capacity, 0) - COALESCE(cmp.certified_working_capacity, 0) AS variance,\n    (CASE\n        WHEN cmp.cert_path_hierarchy IS NULL THEN 'Not on certificate'\n        WHEN cmp.id IS NULL THEN 'Cell no longer exists'\n        WHEN cmp.operationally_active = FALSE THEN 'Temporarily deactivated'\n        WHEN COALESCE(cmp.actual_working_capacity, 0) < COALESCE(cmp.certified_working_capacity, 0) THEN 'Working capacity reduced'\n        ELSE 'Working capacity increased'\n    END) AS variance_type,\n    INITCAP(cmp.status) AS status,\n    (CASE WHEN cmp.temporarily_off_cell_cert THEN 'Yes' ELSE 'No' END) AS temporarily_off_cell_cert,\n    INITCAP(REPLACE(cmp.deactivated_reason, '_', ' ')) AS deactivated_reason,\n    cmp.deactivated_date,\n    cmp.proposed_reactivation_date,\n    cmp.certified_cna,\n    cmp.cna,\n    cmp.certified_max_capacity,\n    cmp.max_capacity\nFROM cmp\nJOIN cfg ON cfg.prison_id = cmp.prison_id\nWHERE COALESCE(cmp.status, '') <> 'ARCHIVED'\n  AND COALESCE(cmp.actual_working_capacity, 0) <> COALESCE(cmp.certified_working_capacity, 0)\nORDER BY cfg.prison_name, cmp.path_hierarchy",
+      "query": "WITH cfg AS (\n    SELECT p.prison_id, p.name AS prison_name\n    FROM prisons.prisonregister_prison p\n    JOIN prisons.locationsinsideprison_prison_configuration pc ON pc.prison_id = p.prison_id\n    WHERE p.active = true AND pc.certification_approval_required = true\n),\nroots AS (\n    SELECT l.id AS loc_id, c.prison_id\n    FROM prisons.locationsinsideprison_cell_certificate c\n    JOIN cfg ON cfg.prison_id = c.prison_id\n    JOIN prisons.locationsinsideprison_cell_certificate_location l ON l.cell_certificate_id = c.id\n    WHERE c.current = true\n),\nn2 AS (SELECT l.id AS loc_id, r.prison_id FROM prisons.locationsinsideprison_cell_certificate_location l JOIN roots r ON l.parent_location_id = r.loc_id),\nn3 AS (SELECT l.id AS loc_id, r.prison_id FROM prisons.locationsinsideprison_cell_certificate_location l JOIN n2 r ON l.parent_location_id = r.loc_id),\nn4 AS (SELECT l.id AS loc_id, r.prison_id FROM prisons.locationsinsideprison_cell_certificate_location l JOIN n3 r ON l.parent_location_id = r.loc_id),\nn5 AS (SELECT l.id AS loc_id, r.prison_id FROM prisons.locationsinsideprison_cell_certificate_location l JOIN n4 r ON l.parent_location_id = r.loc_id),\nn6 AS (SELECT l.id AS loc_id, r.prison_id FROM prisons.locationsinsideprison_cell_certificate_location l JOIN n5 r ON l.parent_location_id = r.loc_id),\ncert_ids AS (\n    SELECT loc_id, prison_id FROM roots\n    UNION ALL SELECT loc_id, prison_id FROM n2\n    UNION ALL SELECT loc_id, prison_id FROM n3\n    UNION ALL SELECT loc_id, prison_id FROM n4\n    UNION ALL SELECT loc_id, prison_id FROM n5\n    UNION ALL SELECT loc_id, prison_id FROM n6\n),\ncert AS (\n    SELECT ci.prison_id,\n           l.path_hierarchy,\n           l.location_code,\n           l.cell_mark,\n           l.certified_normal_accommodation,\n           l.working_capacity,\n           l.max_capacity,\n           l.specialist_cell_types\n    FROM cert_ids ci\n    JOIN prisons.locationsinsideprison_cell_certificate_location l ON l.id = ci.loc_id\n    WHERE l.location_type = 'CELL' AND l.converted_cell_type IS NULL\n),\ninactive_ancestors AS (\n    SELECT c.id AS loc_id\n    FROM prisons.locationsinsideprison_location c\n    JOIN cfg ON cfg.prison_id = c.prison_id\n    JOIN prisons.locationsinsideprison_location a\n      ON a.prison_id = c.prison_id\n     AND c.path_hierarchy LIKE a.path_hierarchy || '-%'\n     AND a.status <> 'ACTIVE'\n    WHERE c.location_type_discriminator = 'CELL'\n    GROUP BY c.id\n),\nlive_cell_types AS (\n    SELECT location_id, LISTAGG(DISTINCT val, ', ') WITHIN GROUP (ORDER BY val) AS cell_type\n    FROM (SELECT location_id, INITCAP(REPLACE(specialist_cell_type, '_', ' ')) AS val\n          FROM prisons.locationsinsideprison_specialist_cell) sc\n    GROUP BY location_id\n),\nlive AS (\n    SELECT l.id,\n           l.prison_id,\n           l.path_hierarchy,\n           l.code AS location_code,\n           l.cell_mark,\n           l.status,\n           l.deactivated_reason,\n           CAST(l.deactivated_date AS DATE) AS deactivated_date,\n           l.proposed_reactivation_date,\n           l.temporarily_off_cell_cert,\n           cap.certified_normal_accommodation AS cna,\n           cap.max_capacity,\n           lct.cell_type,\n           (CASE WHEN l.status = 'ACTIVE' AND ia.loc_id IS NULL THEN TRUE ELSE FALSE END) AS operationally_active,\n           (CASE WHEN l.status = 'ACTIVE' AND ia.loc_id IS NULL THEN COALESCE(cap.working_capacity, 0) ELSE 0 END) AS actual_working_capacity\n    FROM prisons.locationsinsideprison_location l\n    JOIN cfg ON cfg.prison_id = l.prison_id\n    LEFT JOIN prisons.locationsinsideprison_capacity cap ON cap.id = l.capacity_id\n    LEFT JOIN inactive_ancestors ia ON ia.loc_id = l.id\n    LEFT JOIN live_cell_types lct ON lct.location_id = l.id\n    WHERE l.location_type_discriminator = 'CELL' AND l.converted_cell_type IS NULL\n),\ncmp AS (\n    SELECT\n        COALESCE(lv.prison_id, ct.prison_id) AS prison_id,\n        COALESCE(lv.path_hierarchy, ct.path_hierarchy) AS path_hierarchy,\n        ct.path_hierarchy AS cert_path_hierarchy,\n        lv.id,\n        COALESCE(lv.location_code, ct.location_code) AS location_code,\n        COALESCE(lv.cell_mark, ct.cell_mark) AS cell_mark,\n        (CASE WHEN lv.id IS NOT NULL THEN lv.cell_type\n              ELSE INITCAP(REPLACE(REPLACE(NULLIF(ct.specialist_cell_types, ''), '_', ' '), ',', ', '))\n         END) AS cell_type,\n        lv.status,\n        lv.deactivated_reason,\n        lv.deactivated_date,\n        lv.proposed_reactivation_date,\n        lv.temporarily_off_cell_cert,\n        lv.operationally_active,\n        lv.cna,\n        lv.max_capacity,\n        lv.actual_working_capacity,\n        ct.certified_normal_accommodation AS certified_cna,\n        ct.working_capacity AS certified_working_capacity,\n        ct.max_capacity AS certified_max_capacity\n    FROM live lv\n    FULL OUTER JOIN cert ct ON ct.prison_id = lv.prison_id AND ct.path_hierarchy = lv.path_hierarchy\n),\ndiff AS (\n    SELECT cmp.*,\n           COALESCE(cmp.cna, 0) - COALESCE(cmp.certified_cna, 0) AS cna_variance,\n           COALESCE(cmp.actual_working_capacity, 0) - COALESCE(cmp.certified_working_capacity, 0) AS variance,\n           COALESCE(cmp.max_capacity, 0) - COALESCE(cmp.certified_max_capacity, 0) AS max_capacity_variance\n    FROM cmp\n    WHERE COALESCE(cmp.status, '') <> 'ARCHIVED'\n)\nSELECT\n    diff.prison_id,\n    cfg.prison_name,\n    cfg.prison_name || '-' || LPAD(SPLIT_PART(diff.path_hierarchy, '-', 1), 6, '0') || '-' || LPAD(SPLIT_PART(diff.path_hierarchy, '-', 2), 6, '0') || '-' || LPAD(SPLIT_PART(diff.path_hierarchy, '-', 3), 6, '0') || '-' || LPAD(SPLIT_PART(diff.path_hierarchy, '-', 4), 6, '0') || '-' || LPAD(SPLIT_PART(diff.path_hierarchy, '-', 5), 6, '0') || '-' || LPAD(SPLIT_PART(diff.path_hierarchy, '-', 6), 6, '0') AS sort_key,\n    diff.id,\n    diff.path_hierarchy,\n    COALESCE(CASE WHEN diff.id IS NULL THEN '' ELSE diff.path_hierarchy END, '') AS cell_link_text,\n    'Current cell certificate' AS certificate_link_text,\n    diff.location_code,\n    diff.cell_mark,\n    diff.cell_type,\n    diff.certified_cna,\n    diff.cna,\n    diff.cna_variance,\n    diff.certified_working_capacity,\n    COALESCE(diff.actual_working_capacity, 0) AS actual_working_capacity,\n    diff.variance,\n    diff.certified_max_capacity,\n    diff.max_capacity,\n    diff.max_capacity_variance,\n    (CASE\n        WHEN diff.cert_path_hierarchy IS NULL THEN 'Not on certificate'\n        WHEN diff.id IS NULL THEN 'Cell no longer exists'\n        WHEN diff.variance <> 0 AND diff.operationally_active = FALSE THEN 'Temporarily deactivated'\n        WHEN diff.variance < 0 THEN 'Working capacity reduced'\n        WHEN diff.variance > 0 THEN 'Working capacity increased'\n        ELSE 'CNA or maximum capacity changed'\n    END) AS variance_type,\n    RTRIM((CASE WHEN diff.cna_variance <> 0 THEN 'CNA, ' ELSE '' END)\n       || (CASE WHEN diff.variance <> 0 THEN 'Working capacity, ' ELSE '' END)\n       || (CASE WHEN diff.max_capacity_variance <> 0 THEN 'Maximum capacity, ' ELSE '' END), ', ') AS capacities_differing,\n    INITCAP(diff.status) AS status,\n    (CASE WHEN diff.temporarily_off_cell_cert THEN 'Yes' ELSE 'No' END) AS temporarily_off_cell_cert,\n    INITCAP(REPLACE(diff.deactivated_reason, '_', ' ')) AS deactivated_reason,\n    diff.deactivated_date,\n    diff.proposed_reactivation_date\nFROM diff\nJOIN cfg ON cfg.prison_id = diff.prison_id\nWHERE diff.cna_variance <> 0 OR diff.variance <> 0 OR diff.max_capacity_variance <> 0\nORDER BY cfg.prison_name, diff.path_hierarchy",
       "schema": {
         "field": [
           {
@@ -422,6 +422,18 @@
             "type": "string"
           },
           {
+            "name": "certified_cna",
+            "type": "int"
+          },
+          {
+            "name": "cna",
+            "type": "int"
+          },
+          {
+            "name": "cna_variance",
+            "type": "int"
+          },
+          {
             "name": "certified_working_capacity",
             "type": "int"
           },
@@ -434,7 +446,23 @@
             "type": "int"
           },
           {
+            "name": "certified_max_capacity",
+            "type": "int"
+          },
+          {
+            "name": "max_capacity",
+            "type": "int"
+          },
+          {
+            "name": "max_capacity_variance",
+            "type": "int"
+          },
+          {
             "name": "variance_type",
+            "type": "string"
+          },
+          {
+            "name": "capacities_differing",
             "type": "string"
           },
           {
@@ -456,22 +484,6 @@
           {
             "name": "proposed_reactivation_date",
             "type": "date"
-          },
-          {
-            "name": "certified_cna",
-            "type": "int"
-          },
-          {
-            "name": "cna",
-            "type": "int"
-          },
-          {
-            "name": "certified_max_capacity",
-            "type": "int"
-          },
-          {
-            "name": "max_capacity",
-            "type": "int"
           }
         ]
       }
@@ -860,9 +872,9 @@
     },
     {
       "id": "cell-certificate-capacity-variance",
-      "name": "Working capacity variance (certificate v actual)",
-      "description": "Every cell in a prison with an active certification requirement where the working capacity on the approved cell certificate differs from the working capacity the cell is actually operating at, ordered by establishment then location. A temporarily deactivated cell - or a cell under a temporarily deactivated wing, landing or spur - counts as a working capacity of zero, so temporary changes appear here as a variance. Also lists cells that are not on the certificate and certificate entries whose cell no longer exists. Archived cells are excluded. Shows each cell's specialist cell types, so cells operating at a working capacity of zero can be explained or corrected. Each row links to the cell in Locations Inside Prison and to the prison's current cell certificate.",
-      "version": "1.1.0",
+      "name": "Capacity variance (certificate v actual)",
+      "description": "Every cell in a prison with an active certification requirement where the CNA, working capacity or maximum capacity on the approved cell certificate differs from the figure the cell is actually operating at, ordered by establishment then location. A temporarily deactivated cell - or a cell under a temporarily deactivated wing, landing or spur - counts as a working capacity of zero, so temporary changes appear here as a variance. Also lists cells that are not on the certificate and certificate entries whose cell no longer exists. Archived cells are excluded. Shows each cell's specialist cell types, so cells operating at a working capacity of zero can be explained or corrected. Each row links to the cell in Locations Inside Prison and to the prison's current cell certificate.",
+      "version": "2.0.0",
       "dataset": "$ref:certificate-capacity-variance",
       "render": "HTML",
       "feature": [
@@ -935,6 +947,27 @@
             "formula": "make_url('https://locations-inside-prison-${env}.hmpps.service.justice.gov.uk/${prison_id}/cell-certificate/current',${certificate_link_text},TRUE)"
           },
           {
+            "name": "$ref:certified_cna",
+            "display": "Certified CNA",
+            "sortable": true,
+            "visible": "true",
+            "defaultsort": false
+          },
+          {
+            "name": "$ref:cna",
+            "display": "Actual CNA",
+            "sortable": true,
+            "visible": "true",
+            "defaultsort": false
+          },
+          {
+            "name": "$ref:cna_variance",
+            "display": "CNA difference",
+            "sortable": true,
+            "visible": "true",
+            "defaultsort": false
+          },
+          {
             "name": "$ref:certified_working_capacity",
             "display": "Certified working capacity",
             "sortable": true,
@@ -950,7 +983,28 @@
           },
           {
             "name": "$ref:variance",
-            "display": "Difference",
+            "display": "Working capacity difference",
+            "sortable": true,
+            "visible": "true",
+            "defaultsort": false
+          },
+          {
+            "name": "$ref:certified_max_capacity",
+            "display": "Certified maximum capacity",
+            "sortable": true,
+            "visible": "true",
+            "defaultsort": false
+          },
+          {
+            "name": "$ref:max_capacity",
+            "display": "Actual maximum capacity",
+            "sortable": true,
+            "visible": "true",
+            "defaultsort": false
+          },
+          {
+            "name": "$ref:max_capacity_variance",
+            "display": "Maximum capacity difference",
             "sortable": true,
             "visible": "true",
             "defaultsort": false
@@ -984,9 +1038,21 @@
                 {
                   "name": "Cell no longer exists",
                   "display": "Cell no longer exists"
+                },
+                {
+                  "name": "CNA or maximum capacity changed",
+                  "display": "CNA or maximum capacity changed"
                 }
               ]
             },
+            "wordwrap": "break-words"
+          },
+          {
+            "name": "$ref:capacities_differing",
+            "display": "Capacities that differ",
+            "sortable": true,
+            "visible": "true",
+            "defaultsort": false,
             "wordwrap": "break-words"
           },
           {
@@ -1075,34 +1141,6 @@
           {
             "name": "$ref:cell_mark",
             "display": "Door mark",
-            "sortable": true,
-            "visible": "false",
-            "defaultsort": false
-          },
-          {
-            "name": "$ref:certified_cna",
-            "display": "Certified CNA",
-            "sortable": true,
-            "visible": "false",
-            "defaultsort": false
-          },
-          {
-            "name": "$ref:cna",
-            "display": "Actual CNA",
-            "sortable": true,
-            "visible": "false",
-            "defaultsort": false
-          },
-          {
-            "name": "$ref:certified_max_capacity",
-            "display": "Certified max capacity",
-            "sortable": true,
-            "visible": "false",
-            "defaultsort": false
-          },
-          {
-            "name": "$ref:max_capacity",
-            "display": "Actual max capacity",
             "sortable": true,
             "visible": "false",
             "defaultsort": false
