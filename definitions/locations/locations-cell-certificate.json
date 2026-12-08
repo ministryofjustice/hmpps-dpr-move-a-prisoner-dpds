@@ -1,7 +1,7 @@
 {
   "id": "residential-cell-certificate",
   "name": "Certified cell capacity",
-  "description": "Cells and certified capacity for every prison with an active certification requirement and a current cell certificate, taken from the approved cell certificate (the certified snapshot of accommodation). Supports the Capacity Management team.",
+  "description": "Cells and certified capacity for every prison with an active certification requirement and a current cell certificate, taken from the approved cell certificate (the certified snapshot of accommodation), with a comparison of the certificate against the capacity each cell is actually operating at. Also lists active cells with a working capacity of zero in every active prison, whether or not it uses cell certificates. Supports the Capacity Management team.",
   "metadata": {
     "author": "Michael Willis",
     "version": "1.0.0",
@@ -484,6 +484,101 @@
           {
             "name": "proposed_reactivation_date",
             "type": "date"
+          }
+        ]
+      }
+    },
+    {
+      "id": "active-cells-zero-working-capacity",
+      "name": "Active cells with a working capacity of zero",
+      "description": "One row per cell, in every active prison, that is active - and not under a deactivated wing, landing or spur - but has a working capacity of zero, taken from the live locations. Shows the cell's accommodation type, specialist cell types and used-for types, its CNA and maximum capacity, and, where the prison uses cell certificates, whether the cell is on the current certificate and its certified working capacity. Converted cells and archived cells are excluded.",
+      "datasource": "dps_locations",
+      "query": "WITH cfg AS (\n    SELECT p.prison_id, p.name AS prison_name\n    FROM prisons.prisonregister_prison p\n    WHERE p.active = true\n),\ncertified_prisons AS (\n    SELECT DISTINCT c.prison_id\n    FROM prisons.locationsinsideprison_cell_certificate c\n    JOIN prisons.locationsinsideprison_prison_configuration pc ON pc.prison_id = c.prison_id\n    WHERE c.current = true AND pc.certification_approval_required = true\n),\nroots AS (\n    SELECT l.id AS loc_id, c.prison_id\n    FROM prisons.locationsinsideprison_cell_certificate c\n    JOIN cfg ON cfg.prison_id = c.prison_id\n    JOIN certified_prisons cp ON cp.prison_id = c.prison_id\n    JOIN prisons.locationsinsideprison_cell_certificate_location l ON l.cell_certificate_id = c.id\n    WHERE c.current = true\n),\nn2 AS (SELECT l.id AS loc_id, r.prison_id FROM prisons.locationsinsideprison_cell_certificate_location l JOIN roots r ON l.parent_location_id = r.loc_id),\nn3 AS (SELECT l.id AS loc_id, r.prison_id FROM prisons.locationsinsideprison_cell_certificate_location l JOIN n2 r ON l.parent_location_id = r.loc_id),\nn4 AS (SELECT l.id AS loc_id, r.prison_id FROM prisons.locationsinsideprison_cell_certificate_location l JOIN n3 r ON l.parent_location_id = r.loc_id),\nn5 AS (SELECT l.id AS loc_id, r.prison_id FROM prisons.locationsinsideprison_cell_certificate_location l JOIN n4 r ON l.parent_location_id = r.loc_id),\nn6 AS (SELECT l.id AS loc_id, r.prison_id FROM prisons.locationsinsideprison_cell_certificate_location l JOIN n5 r ON l.parent_location_id = r.loc_id),\ncert_ids AS (\n    SELECT loc_id, prison_id FROM roots\n    UNION ALL SELECT loc_id, prison_id FROM n2\n    UNION ALL SELECT loc_id, prison_id FROM n3\n    UNION ALL SELECT loc_id, prison_id FROM n4\n    UNION ALL SELECT loc_id, prison_id FROM n5\n    UNION ALL SELECT loc_id, prison_id FROM n6\n),\ncert AS (\n    SELECT ci.prison_id, l.path_hierarchy, l.working_capacity\n    FROM cert_ids ci\n    JOIN prisons.locationsinsideprison_cell_certificate_location l ON l.id = ci.loc_id\n    WHERE l.location_type = 'CELL' AND l.converted_cell_type IS NULL\n),\ninactive_ancestors AS (\n    SELECT c.id AS loc_id\n    FROM prisons.locationsinsideprison_location c\n    JOIN cfg ON cfg.prison_id = c.prison_id\n    JOIN prisons.locationsinsideprison_location a\n      ON a.prison_id = c.prison_id\n     AND c.path_hierarchy LIKE a.path_hierarchy || '-%'\n     AND a.status <> 'ACTIVE'\n    WHERE c.location_type_discriminator = 'CELL'\n    GROUP BY c.id\n),\nlive_cell_types AS (\n    SELECT location_id, LISTAGG(DISTINCT val, ', ') WITHIN GROUP (ORDER BY val) AS cell_type\n    FROM (SELECT location_id, INITCAP(REPLACE(specialist_cell_type, '_', ' ')) AS val\n          FROM prisons.locationsinsideprison_specialist_cell) sc\n    GROUP BY location_id\n),\nlive_used_for AS (\n    SELECT location_id, LISTAGG(DISTINCT val, ', ') WITHIN GROUP (ORDER BY val) AS used_for\n    FROM (SELECT location_id, INITCAP(REPLACE(used_for, '_', ' ')) AS val\n          FROM prisons.locationsinsideprison_cell_used_for) uf\n    GROUP BY location_id\n)\nSELECT\n    l.prison_id,\n    cfg.prison_name,\n    cfg.prison_name || '-' || LPAD(SPLIT_PART(l.path_hierarchy, '-', 1), 6, '0') || '-' || LPAD(SPLIT_PART(l.path_hierarchy, '-', 2), 6, '0') || '-' || LPAD(SPLIT_PART(l.path_hierarchy, '-', 3), 6, '0') || '-' || LPAD(SPLIT_PART(l.path_hierarchy, '-', 4), 6, '0') || '-' || LPAD(SPLIT_PART(l.path_hierarchy, '-', 5), 6, '0') || '-' || LPAD(SPLIT_PART(l.path_hierarchy, '-', 6), 6, '0') AS sort_key,\n    l.id,\n    l.path_hierarchy,\n    l.path_hierarchy AS cell_link_text,\n    l.code AS location_code,\n    l.cell_mark,\n    INITCAP(REPLACE(l.accommodation_type, '_', ' ')) AS accommodation_type,\n    lct.cell_type,\n    luf.used_for,\n    cap.certified_normal_accommodation AS cna,\n    COALESCE(cap.working_capacity, 0) AS working_capacity,\n    cap.max_capacity,\n    ct.working_capacity AS certified_working_capacity,\n    (CASE\n        WHEN cp.prison_id IS NULL THEN 'Prison not using cell certificates'\n        WHEN ct.path_hierarchy IS NULL THEN 'No'\n        ELSE 'Yes'\n    END) AS on_certificate\nFROM prisons.locationsinsideprison_location l\nJOIN cfg ON cfg.prison_id = l.prison_id\nLEFT JOIN prisons.locationsinsideprison_capacity cap ON cap.id = l.capacity_id\nLEFT JOIN inactive_ancestors ia ON ia.loc_id = l.id\nLEFT JOIN live_cell_types lct ON lct.location_id = l.id\nLEFT JOIN live_used_for luf ON luf.location_id = l.id\nLEFT JOIN certified_prisons cp ON cp.prison_id = l.prison_id\nLEFT JOIN cert ct ON ct.prison_id = l.prison_id AND ct.path_hierarchy = l.path_hierarchy\nWHERE l.location_type_discriminator = 'CELL'\n  AND l.converted_cell_type IS NULL\n  AND l.status = 'ACTIVE'\n  AND ia.loc_id IS NULL\n  AND COALESCE(cap.working_capacity, 0) = 0\nORDER BY cfg.prison_name, l.path_hierarchy",
+      "schema": {
+        "field": [
+          {
+            "name": "prison_id",
+            "type": "string"
+          },
+          {
+            "name": "prison_name",
+            "type": "string"
+          },
+          {
+            "name": "sort_key",
+            "type": "string"
+          },
+          {
+            "name": "id",
+            "type": "string"
+          },
+          {
+            "name": "path_hierarchy",
+            "type": "string"
+          },
+          {
+            "name": "cell_link_text",
+            "type": "string"
+          },
+          {
+            "name": "location_code",
+            "type": "string"
+          },
+          {
+            "name": "cell_mark",
+            "type": "string"
+          },
+          {
+            "name": "accommodation_type",
+            "type": "string"
+          },
+          {
+            "name": "cell_type",
+            "type": "string"
+          },
+          {
+            "name": "used_for",
+            "type": "string"
+          },
+          {
+            "name": "cna",
+            "type": "int"
+          },
+          {
+            "name": "working_capacity",
+            "type": "int"
+          },
+          {
+            "name": "max_capacity",
+            "type": "int"
+          },
+          {
+            "name": "certified_working_capacity",
+            "type": "int"
+          },
+          {
+            "name": "on_certificate",
+            "type": "string"
+          }
+        ]
+      }
+    },
+    {
+      "id": "all-prisons",
+      "name": "All active prisons",
+      "datasource": "datamart",
+      "query": "SELECT DISTINCT l.prison_id, p.name AS prison_name FROM prisons.locationsinsideprison_location l JOIN prisons.prisonregister_prison p ON p.prison_id = l.prison_id WHERE p.active = true AND l.location_type_discriminator = 'CELL' ORDER BY p.name",
+      "schema": {
+        "field": [
+          {
+            "name": "prison_id",
+            "type": "string",
+            "display": "Prison Id"
+          },
+          {
+            "name": "prison_name",
+            "type": "string",
+            "display": "Prison name"
           }
         ]
       }
@@ -1127,6 +1222,191 @@
           {
             "name": "$ref:proposed_reactivation_date",
             "display": "Proposed reactivation date",
+            "sortable": true,
+            "visible": "true",
+            "defaultsort": false
+          },
+          {
+            "name": "$ref:location_code",
+            "display": "Location code (Cell)",
+            "sortable": true,
+            "visible": "false",
+            "defaultsort": false
+          },
+          {
+            "name": "$ref:cell_mark",
+            "display": "Door mark",
+            "sortable": true,
+            "visible": "false",
+            "defaultsort": false
+          }
+        ]
+      }
+    },
+    {
+      "id": "active-cells-zero-working-capacity",
+      "name": "Active cells with a working capacity of zero",
+      "description": "Every active cell, in every active prison, that has a working capacity of zero, ordered by establishment then location, so the cells can be checked and their working capacity corrected where needed. A cell under a deactivated wing, landing or spur is not counted as active. Shows each cell's accommodation type, specialist cell types and used-for types, and, where the prison uses cell certificates, whether the cell is on the current certificate and its certified working capacity. Each row links to the cell in Locations Inside Prison.",
+      "version": "1.0.0",
+      "dataset": "$ref:active-cells-zero-working-capacity",
+      "render": "HTML",
+      "feature": [
+        {
+          "type": "print"
+        }
+      ],
+      "metadata": {
+        "hints": [
+          "interactive"
+        ]
+      },
+      "specification": {
+        "template": "list",
+        "field": [
+          {
+            "name": "$ref:prison_id",
+            "display": "Prison",
+            "sortable": false,
+            "visible": "false",
+            "defaultsort": false,
+            "filter": {
+              "type": "multiselect",
+              "mandatory": false,
+              "dynamicoptions": {
+                "maximumOptions": 140,
+                "returnAsStaticOptions": true,
+                "dataset": "all-prisons",
+                "name": "prison_id",
+                "display": "prison_name"
+              }
+            }
+          },
+          {
+            "name": "$ref:sort_key",
+            "display": "Sort order",
+            "sortable": true,
+            "visible": "false",
+            "defaultsort": true,
+            "sortdirection": "asc"
+          },
+          {
+            "name": "$ref:prison_name",
+            "display": "Establishment",
+            "sortable": true,
+            "visible": "true",
+            "defaultsort": false
+          },
+          {
+            "name": "$ref:path_hierarchy",
+            "display": "Cell Ref",
+            "sortable": true,
+            "visible": "true",
+            "defaultsort": false
+          },
+          {
+            "name": "$ref:cell_link_text",
+            "display": "View cell",
+            "sortable": false,
+            "visible": "true",
+            "defaultsort": false,
+            "formula": "make_url('https://locations-inside-prison-${env}.hmpps.service.justice.gov.uk/view-and-update-locations/${prison_id}/${id}',${cell_link_text},TRUE)"
+          },
+          {
+            "name": "$ref:accommodation_type",
+            "display": "Accommodation type",
+            "sortable": true,
+            "visible": "true",
+            "defaultsort": false,
+            "filter": {
+              "type": "multiselect",
+              "mandatory": false,
+              "staticoptions": [
+                {
+                  "name": "Care And Separation",
+                  "display": "Care And Separation"
+                },
+                {
+                  "name": "Healthcare Inpatients",
+                  "display": "Healthcare Inpatients"
+                },
+                {
+                  "name": "Normal Accommodation",
+                  "display": "Normal Accommodation"
+                },
+                {
+                  "name": "Other Non Residential",
+                  "display": "Other Non Residential"
+                }
+              ]
+            },
+            "wordwrap": "break-words"
+          },
+          {
+            "name": "$ref:cell_type",
+            "display": "Cell type",
+            "sortable": true,
+            "visible": "true",
+            "defaultsort": false,
+            "wordwrap": "break-words"
+          },
+          {
+            "name": "$ref:used_for",
+            "display": "Used for",
+            "sortable": true,
+            "visible": "true",
+            "defaultsort": false,
+            "wordwrap": "break-words"
+          },
+          {
+            "name": "$ref:cna",
+            "display": "CNA",
+            "sortable": true,
+            "visible": "true",
+            "defaultsort": false
+          },
+          {
+            "name": "$ref:working_capacity",
+            "display": "Working capacity",
+            "sortable": true,
+            "visible": "true",
+            "defaultsort": false
+          },
+          {
+            "name": "$ref:max_capacity",
+            "display": "Maximum capacity",
+            "sortable": true,
+            "visible": "true",
+            "defaultsort": false
+          },
+          {
+            "name": "$ref:on_certificate",
+            "display": "On cell certificate",
+            "sortable": true,
+            "visible": "true",
+            "defaultsort": false,
+            "wordwrap": "break-words",
+            "filter": {
+              "type": "multiselect",
+              "mandatory": false,
+              "staticoptions": [
+                {
+                  "name": "Yes",
+                  "display": "Yes"
+                },
+                {
+                  "name": "No",
+                  "display": "No"
+                },
+                {
+                  "name": "Prison not using cell certificates",
+                  "display": "Prison not using cell certificates"
+                }
+              ]
+            }
+          },
+          {
+            "name": "$ref:certified_working_capacity",
+            "display": "Certified working capacity",
             "sortable": true,
             "visible": "true",
             "defaultsort": false
